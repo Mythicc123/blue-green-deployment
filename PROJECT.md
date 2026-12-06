@@ -12,7 +12,7 @@ A blue-green deployment system that deploys a new version of the multi-container
 
 ## Core Value
 
-Zero-downtime deployments — users experience no interruption when a new version is released. The old version stays running until the new version is confirmed healthy.
+Validate the new version before routing traffic to it. Keep the previous slot running so the workflow can return traffic to it if the public smoke test fails.
 
 ## Project Type
 
@@ -56,7 +56,7 @@ EC2 Instance (13.236.205.122)
 ├── /opt/green/           (Green environment: docker-compose.yml + .env)
 │   └── green-api (Docker container)
 ├── Nginx (port 80)       (Switches between blue and green)
-│   └── /etc/nginx/sites-available/blue-green
+│   └── /etc/nginx/sites-enabled/blue-green
 └── MongoDB (port 27017) (Shared, from multi-container-service)
 ```
 
@@ -68,9 +68,9 @@ Traffic flow:
 Deployment flow:
 1. Deploy new version to inactive environment (blue if green active, vice versa)
 2. Health check the new environment
-3. Switch Nginx config to point to new environment
-4. Reload Nginx (zero downtime)
-5. Old environment can be torn down or kept for instant rollback
+3. Point the enabled Nginx symlink at the new slot, validate the config, reload Nginx, and record the active slot
+4. Run public API smoke tests while the previous slot continues running
+5. If the smoke step fails, check the previous slot’s health and switch traffic back if healthy. The workflow run stays failed.
 
 ## Evolution
 

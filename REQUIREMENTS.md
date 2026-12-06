@@ -14,22 +14,23 @@
 ### Infrastructure
 
 - [ ] **BG-01**: Dual environment setup — `/opt/blue/` and `/opt/green/` directories each contain a Docker Compose project with the Node.js API container. Blue on port 3001, green on port 3002.
-- [ ] **BG-02**: Nginx symlink-based switching — two pre-written Nginx config files (`blue-green-blue.conf`, `blue-green-green.conf`) in `/etc/nginx/sites-available/`, activated via `ln -sf` symlink to `/etc/nginx/sites-enabled/blue-green`, followed by `nginx -s reload`. Zero-downtime.
+- [ ] **BG-02**: Nginx symlink-based switching — two pre-written Nginx config files (`blue-green-blue.conf`, `blue-green-green.conf`) in `/etc/nginx/sites-available/`, activated via `ln -sf` symlink to `/etc/nginx/sites-enabled/blue-green`, followed by `nginx -s reload`.
 - [ ] **BG-03**: Health check polling before switch — CI/CD or manual script polls `http://localhost:<inactive_port>/health` until healthy (up to 60s), before Nginx switch is triggered.
 - [ ] **BG-04**: Active slot state tracking — `/var/run/blue-green-state` contains `blue` or `green` text, updated after each switch. Readable by CI/CD and humans.
 - [ ] **BG-05**: Shared MongoDB connection — both environments connect to the existing multi-container-service MongoDB via `MONGO_URL` environment variable, not a baked-in connection string.
 
 ### CI/CD Pipeline
 
-- [ ] **BG-06**: Automated CI/CD pipeline on push — GitHub Actions `deploy.yml` triggers on push to main. Steps: determine active slot, deploy to inactive slot, health check, Nginx switch, smoke test.
-- [ ] **BG-07**: Immutable Docker image tags — images tagged with git SHA (e.g., `v1.0.0-sha-abc1234`), never `latest`. Each deploy is reproducible.
-- [ ] **BG-08**: Concurrency lock — GitHub Actions concurrency group prevents simultaneous deployments. Deployment lock file on EC2 (`/tmp/blue-green-deploy.lock`) as secondary protection.
+- [ ] **BG-06**: Automated CI/CD pipeline on push — GitHub Actions `deploy.yml` triggers on push to `master` and manual dispatch. Steps: determine active slot, deploy to inactive slot, health check, Nginx switch, smoke test.
+- [ ] **BG-07**: Immutable Docker image tags — the workflow pushes images tagged `sha-<github-sha>` and deploys that tag.
+- [ ] **BG-08**: Concurrency lock — GitHub Actions cancels in-progress runs in the repository concurrency group. The inline deploy step uses an EC2 lock directory (`/tmp/blue-green-deploy.lock`).
 - [ ] **BG-09**: Smoke test after switch — CI/CD calls Todo API endpoints (GET/POST/PUT/DELETE) through the public IP after Nginx switch to confirm full path works.
 
 ### Rollback
 
-- [ ] **BG-10**: Manual rollback — SSH script that reads `/var/run/blue-green-state`, flips Nginx symlink to the other slot, runs `nginx -s reload`. No container rebuild needed.
-- [ ] **BG-11**: Old slot stays alive — after switch, the previously active environment keeps running. Rollback is instant Nginx reload, not a full redeploy.
+- [ ] **BG-10**: Manual rollback — SSH script that runs the remote rollback script, which reads `/var/run/blue-green-state`, checks the other slot’s health, updates the Nginx symlink, validates and reloads Nginx, and records the switch.
+- [ ] **BG-11**: Old slot stays alive — after switch, the previously active environment keeps running. Rollback reuses the running slot.
+- [x] **BG-15**: Automatic rollback on post-switch smoke test failure — the workflow switches Nginx back to the previous slot if it passes its health check, then requests public `/health`. The workflow run stays failed. Earlier failures skip rollback.
 
 ### Monitoring (Bonus)
 
@@ -41,7 +42,7 @@
 
 - **Separate MongoDB per environment** — each blue/green having its own MongoDB adds resource overhead and is deferred to future phases.
 - **Canary traffic splitting** — gradual 5%/10%/50% routing before full switch is complex and deferred.
-- **Automated rollback on failure** — manual rollback is v1. Automated rollback (post-switch monitoring + auto-switch-back) is v1.x.
+- **Continuous post-switch monitoring** — automatic rollback is triggered by the workflow’s one-time post-switch smoke test.
 - **Kubernetes / EKS** — Docker Compose on EC2 is the right abstraction for this project's scope.
 - **Prometheus/Grafana** — basic monitoring (health checks, logs) is sufficient for v1.
 - **Domain / Route53** — IP address access only, domain can be added in v1.x.
@@ -64,6 +65,7 @@
 | BG-07 | 3 | CI/CD: immutable tagging |
 | BG-08 | 3 | CI/CD: concurrency lock |
 | BG-09 | 3 | CI/CD: smoke test |
+| BG-15 | 3 | CI/CD: automatic rollback on smoke test failure |
 | BG-10 | 2 | Rollback script |
 | BG-11 | 1 | Architecture decision |
 | BG-12 | 1 | Health endpoint verification |

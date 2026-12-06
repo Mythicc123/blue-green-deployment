@@ -39,7 +39,7 @@ Using an access token instead of password is recommended:
 
 ## Verification
 
-After setting secrets, push a commit to `main` and verify:
+After setting secrets, push a commit to `master` and verify:
 1. The workflow starts in the Actions tab
 2. The Docker build step succeeds
 3. The deploy step completes (look for "LOCK ACQUIRED" and "LOCK RELEASED" in logs)
@@ -58,6 +58,8 @@ After setting secrets, push a commit to `main` and verify:
 - Ensure the Docker Hub account has push access to `mythicc123/multi-container-service`
 
 **Deploy step failed:**
-- Check that Phase 2 scripts exist at `scripts/*.sh`
-- Verify `/tmp/deploy/` scripts were installed by the setup step
-- Check EC2 lock file: `ssh ubuntu@13.236.205.122 "cat /tmp/blue-green-deploy.lock"`
+- Inspect the inline SSH deploy step logs to find the failing command.
+- If the lock directory is present, read its metadata at `/tmp/blue-green-deploy.lock/data` on EC2.
+
+**Smoke test failed:**
+- Check the automatic rollback step for the restored slot and public health response, or the error that prevented rollback.
