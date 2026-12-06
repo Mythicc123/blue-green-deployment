@@ -51,110 +51,34 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # BG-06 + BG-08: Full deploy pipeline with EC2 lock
-      # Runs entirely inline — no script upload needed
+      # BG-06 + BG-08: Stream the scripts and take the lock on EC2.
+      # Allow for the 5-minute lock wait and 18-minute default work budget.
+      # Keep this timeout below the default LOCK_TTL in scripts/deploy-lock.sh.
       - name: Run blue-green deployment
-        uses: appleboy/ssh-action@v1.2.5
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ubuntu
-          key: ${{ secrets.EC2_SSH_KEY }}
-          script: |
-            set -euo pipefail
-            LOCKFILE="/tmp/blue-green-deploy.lock"
-            LOCK_TIMEOUT=300
-            LOCK_TTL=600
-            export GITHUB_RUN_ID="${GITHUB_RUN_ID:-local}"
-            export GITHUB_RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            echo "=== Starting deployment (run $GITHUB_RUN_ID) ==="
+        timeout-minutes: 25
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          key_file=$(mktemp)
+          trap 'rm -f "$key_file"' EXIT
+          chmod 600 "$key_file"
+          printf '%s\n' "$EC2_SSH_KEY" > "$key_file"
 
-            # BG-08: Remove any leftover lock artifacts
-            rm -rf "$LOCKFILE" 2>/dev/null || true
+          remote_quote() {
+            local value=$1 escaped_quote="'\\''"
+            printf "'%s'" "${value//\'/$escaped_quote}"
+          }
 
-            # BG-08: Acquire lock using mkdir (atomic on all filesystems) + polling
-            acquired=0
-            deadline=$(($(date -u +%s) + LOCK_TIMEOUT))
-            while [[ $(date -u +%s) -lt $deadline ]]; do
-              if mkdir "$LOCKFILE" 2>/dev/null; then
-                acquired=1
-                break
-              fi
-              sleep 2
-            done
-            if [[ $acquired -eq 0 ]]; then
-              echo "ERROR: Could not acquire lock within ${LOCK_TIMEOUT}s"
-              exit 1
-            fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          remote_command="IMAGE_TAG=$(remote_quote "sha-$GITHUB_SHA")"
+          remote_command+=" GITHUB_RUN_ID=$(remote_quote "$GITHUB_RUN_ID")"
+          remote_command+=" GITHUB_RUN_URL=$(remote_quote "$run_url") bash -s"
 
-            MY_PID=$$
-            MY_HOSTNAME=$(hostname -f 2>/dev/null || hostname)
-            now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-            ttl_at=$(date -u -d "+${LOCK_TTL} seconds" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
-            printf '%s\n' \
-              "LOCK_HELD=1" \
-              "PID=${MY_PID}" \
-              "HOSTNAME=${MY_HOSTNAME}" \
-              "ACQUIRED_AT=${now}" \
-              "GITHUB_RUN_ID=${GITHUB_RUN_ID}" \
-              "GITHUB_RUN_URL=${GITHUB_RUN_URL}" \
-              "TTL_AT=${ttl_at}" \
-              > "$LOCKFILE/data"
-            echo "LOCK ACQUIRED: PID=${MY_PID} TTL_AT=${ttl_at}"
-
-            # BG-06: Determine active slot and deploy inline
-            IMAGE_TAG=sha-${{ github.sha }}
-            ACTIVE_SLOT=$(cat /var/run/blue-green-state 2>/dev/null || echo blue)
-            if [[ "$ACTIVE_SLOT" == "blue" ]]; then
-              INACTIVE_SLOT=green
-              INACTIVE_PORT=3002
-            else
-              INACTIVE_SLOT=blue
-              INACTIVE_PORT=3001
-            fi
-            echo "Active slot: $ACTIVE_SLOT"
-            echo "Deploying to inactive slot: $INACTIVE_SLOT (port $INACTIVE_PORT)"
-
-            # BG-06: Pull and start the new version
-            echo "[Deploy] Pulling $IMAGE_TAG to $INACTIVE_SLOT..."
-            cd /opt/"$INACTIVE_SLOT"
-            DOCKER_IMAGE=$(grep DOCKER_IMAGE .env | cut -d= -f2)
-            # Override the image tag in .env
-            sed -i "s|DOCKER_IMAGE=.*|DOCKER_IMAGE=mythicc123/multi-container-service:${IMAGE_TAG}|" .env
-            docker compose pull
-            docker compose up -d
-            echo "[Deploy] Deployed."
-
-            # BG-06: Health check (poll until healthy or 60s timeout)
-            echo "[Health] Checking $INACTIVE_SLOT health..."
-            HEALTH_URL="http://localhost:${INACTIVE_PORT}/health"
-            waited=0
-            while [[ $waited -lt 60 ]]; do
-              if curl -sf "$HEALTH_URL" | grep -q '"status":"ok"'; then
-                echo "[Health] PASS after ${waited}s"
-                break
-              fi
-              sleep 3
-              waited=$((waited + 3))
-            done
-            if [[ $waited -ge 60 ]]; then
-              echo "[Health] FAIL: timed out after 60s"
-              rm -rf "$LOCKFILE"
-              exit 1
-            fi
-
-            # BG-06: Switch Nginx
-            echo "[Nginx] Switching to $INACTIVE_SLOT..."
-            sudo ln -sf /etc/nginx/sites-available/blue-green-${INACTIVE_SLOT}.conf /etc/nginx/sites-enabled/blue-green
-            sudo nginx -t
-            sudo nginx -s reload
-            echo "$INACTIVE_SLOT" | sudo tee /var/run/blue-green-state > /dev/null
-            echo "[Nginx] Switched to $INACTIVE_SLOT"
-
-            # BG-08: Release lock
-            rm -rf "$LOCKFILE"
-            echo "LOCK RELEASED"
-            exit 0
-          timeout: 15m
+          cat scripts/deploy-lock.sh scripts/deploy-remote.sh | \
+            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -i "$key_file" "ubuntu@$EC2_HOST" "$remote_command"
+        shell: bash
 
       # BG-09: Basic smoke test — verify API responds after Nginx switch
       - name: Smoke test API endpoints

@@ -45,6 +45,8 @@ blue-green-deployment/
 │   ├── blue-green-blue.conf      # Nginx config pointing to blue (port 3001)
 │   └── blue-green-green.conf     # Nginx config pointing to green (port 3002)
 ├── scripts/
+│   ├── deploy-lock.sh           # Host lock library for CI deploys
+│   ├── deploy-remote.sh         # Run the CI deploy on EC2
 │   ├── deploy.sh                # Pull + start on inactive slot
 │   ├── health-check.sh          # Poll health endpoint until healthy
 │   ├── switch-nginx.sh          # Switch Nginx symlink + reload
@@ -52,11 +54,14 @@ blue-green-deployment/
 │   ├── get-active-slot.sh       # Read /var/run/blue-green-state
 │   ├── rollback.sh              # Run the rollback script on EC2 via SSH
 │   ├── rollback-remote.sh       # Check fallback health, switch Nginx and record the active slot
-│   ├── ec2-lock.sh             # Manual lock diagnostics utility
+│   ├── ec2-lock.sh              # Inspect or clean up a stale host lock
 │   ├── logs.sh                 # Tail container logs
 │   ├── setup-envs.sh           # Create /opt directories on EC2
 │   └── setup-nginx.sh          # Install Nginx configs on EC2
-├── tests/rollback-remote.test.sh # Docker integration test
+├── tests/
+│   ├── deploy-lock.test.sh      # Lock and streamed deploy failure tests
+│   ├── rollback-remote.test.sh  # Rollback integration test
+│   └── switch-under-load.test.sh # Concurrent HTTP requests during deploys
 ├── src/                         # Todo API source (Docker build context)
 ├── Dockerfile                   # Multi-stage Node.js 20 Alpine build
 ├── package.json
@@ -72,7 +77,7 @@ blue-green-deployment/
 The `.github/workflows/deploy.yml` pipeline runs on pushes to `master` and manual dispatches.
 
 1. Build and push the Docker image with the commit SHA tag `mythicc123/multi-container-service:sha-<github-sha>`.
-2. Acquire the EC2 deployment lock, then pull and start the image in the inactive slot.
+2. Stream the deploy script and lock library to EC2 over SSH. The script acquires the host lock before pulling and starting the image in the inactive slot.
 3. Poll the inactive slot’s localhost `/health` endpoint for `"status":"ok"`. If the health check fails, the pipeline exits before switching traffic.
 4. Switch the Nginx symlink, validate the config, reload Nginx, record the new active slot, and release the lock.
 5. Smoke-test the public IP with `GET /health` and Todo API requests. If the smoke step fails, the pipeline checks the still-running previous slot and switches Nginx back if it is healthy. After a successful rollback, the workflow requests public `/health` and prints the response. The run stays failed even when rollback succeeds.
@@ -100,9 +105,17 @@ From the repo root, run `bash scripts/rollback.sh`. Set `HOST` or `SSH_KEY` to o
 
 Use a deployment where both slots can pass health checks. In GitHub Actions, open **Deploy to EC2 (Blue-Green)**, select **Run workflow**, and enable `simulate_smoke_failure`. This performs a real deployment and switches traffic before deliberately failing the smoke step. Check the rollback step for the restored slot and public health response. The run should end red. Push-triggered runs always use normal smoke tests.
 
-### Test Rollback Locally
+### Test Locally
 
-Run `bash tests/rollback-remote.test.sh` from the repo root with Docker running. The test uses real Nginx and the repository’s slot configs to verify traffic, the symlink, and the state file after a successful rollback, an unhealthy target, a rejected Nginx config, and manual rollback through a fake SSH command.
+Run these commands from the repo root with Docker running. Each test uses Ubuntu 24.04 and mounts the checkout read-only.
+
+```bash
+bash tests/rollback-remote.test.sh
+bash tests/deploy-lock.test.sh
+bash tests/switch-under-load.test.sh
+```
+
+The rollback test checks traffic, the symlink, and the state file with real Nginx. The lock test covers concurrent acquisition, stale takeover, release on failures and signals, and streamed deploy failures. The load test runs the CI deploy script for 20 observed switches with real Nginx, two local Python backends, stubbed Docker Compose, and four parallel clients opening new HTTP connections. It reports total requests, failures, and observed switches. Non-200 responses and transport errors both count as failures. The result applies to this Docker setup and request load.
 
 ---
 
@@ -167,7 +180,9 @@ See [.github/README-secrets.md](.github/README-secrets.md) for step-by-step setu
 
 ## Concurrency Control
 
-GitHub Actions uses a repository-wide concurrency group with `cancel-in-progress: false`: a newer push waits for the in-progress run instead of cancelling it, so a newer push does not stop a run between the Nginx switch and its smoke test (a manual cancel still can). The inline deploy step clears any existing `/tmp/blue-green-deploy.lock` artifact before attempting to acquire that path with `mkdir`. It records metadata in the lock directory and releases it before the smoke step starts. The manual shell scripts run independently of the workflow’s concurrency group.
+GitHub Actions uses a repository-wide concurrency group with `cancel-in-progress: false`, so a newer push does not interrupt the current run. On EC2, the CI deploy script also takes an atomic directory lock at `/tmp/blue-green-deploy.lock` and releases it after writing the active slot, before the public smoke test. It releases its own lock on script exit, including failures and handled signals. Automatic rollback, manual rollback, and manual `run-deploy.sh` do not take this lock.
+
+The lock records the holder PID, hostname, acquisition time, GitHub run ID and URL, a unique token, and its expiry as epoch seconds. A contender waits up to five minutes by default. A published lock is stale only after its lease expires. PID and hostname are recorded for diagnostics because Compose workers can survive the deploy shell. A directory whose metadata has yet to be published stays held until it ages past the TTL. The default 30-minute lease exceeds the enforced host deploy budget and the workflow’s 25-minute deploy step timeout. On EC2, Compose pull and up default to 600 and 300 seconds respectively, with 30 seconds of kill grace each. Use `DEPLOY_PULL_TIMEOUT` and `DEPLOY_UP_TIMEOUT` to change those limits within the lock lease. Acquisition, stale cleanup, and release use a shared `flock` sidecar during filesystem changes.
 
 ---
 
@@ -224,13 +239,14 @@ git commit -m "feat: new feature" && git push origin master
 
 ### Pipeline fails at lock acquisition
 
-```bash
-# Check what's holding the lock
-ssh ubuntu@13.236.205.122 "cat /tmp/blue-green-deploy.lock/data"
+From the repo root, set `EC2_HOST` to the host and stream the diagnostics to it over SSH.
 
-# Inspect the lock directory on EC2
-ssh ubuntu@13.236.205.122 "ls -ld /tmp/blue-green-deploy.lock"
+```bash
+cat scripts/deploy-lock.sh scripts/ec2-lock.sh | ssh "ubuntu@$EC2_HOST" bash -s -- status
+cat scripts/deploy-lock.sh scripts/ec2-lock.sh | ssh "ubuntu@$EC2_HOST" bash -s -- cleanup
 ```
+
+`status` exits 0 for free, 1 for held, and 2 for stale. For a held lock, use the run URL in the output to check the holder. `cleanup` only removes stale locks. If `status` reports an unexpected object, inspect it on EC2 as it may be a legacy lock file.
 
 ### Smoke test fails after deploy
 
