@@ -195,20 +195,37 @@ grep -F 'existing EXIT handler' "$work/trap-output" >/dev/null || fail 'Existing
 echo 'PASS: existing EXIT trap was preserved'
 
 export BG_OPT_DIR="$work/opt" IMAGE_TAG=sha-test
+env_file="$BG_OPT_DIR/green/.env"
+state_file=/var/run/blue-green-state
+site_link=/etc/nginx/sites-enabled/blue-green
 mkdir -p "$BG_OPT_DIR/green" "$work/bin" /etc/nginx/sites-enabled
-printf 'DOCKER_IMAGE=mythicc123/multi-container-service:sha-old\n' > "$BG_OPT_DIR/green/.env"
-printf 'blue\n' > /var/run/blue-green-state
-ln -s /etc/nginx/sites-available/blue-green-blue.conf /etc/nginx/sites-enabled/blue-green
+printf 'DOCKER_IMAGE=mythicc123/multi-container-service:sha-old\n' > "$env_file"
+printf 'blue\n' > "$state_file"
+ln -s /etc/nginx/sites-available/blue-green-blue.conf "$site_link"
 cat > "$work/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$work/docker-calls"
-if [[ "$*" == 'compose pull' ]]; then exit 42; fi
-exit 1
+case "${DEPLOY_TEST_MODE:-pull-fails}:$*" in
+    'pull-fails:compose pull') exit 42 ;;
+    'pull-hangs:compose pull') exec sleep 10 ;;
+    'success:compose pull' | 'success:compose up -d') exit 0 ;;
+    *) exit 1 ;;
+esac
 STUB
 cat > "$work/bin/sudo" <<'STUB'
 #!/usr/bin/env bash
 touch "$work/switch-attempt"
-exit 1
+[[ "${DEPLOY_TEST_MODE:-}" == success ]] || exit 1
+case "$1" in
+    ln | tee) exec "$@" ;;
+    nginx) [[ "$*" == 'nginx -t' || "$*" == 'nginx -s reload' ]] ;;
+    *) exit 1 ;;
+esac
+STUB
+cat > "$work/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+[[ "${DEPLOY_TEST_MODE:-}" == success && "${@: -1}" == http://localhost:3002/health ]] || exit 1
+printf '{"status":"ok"}\n'
 STUB
 chmod +x "$work/bin/"*
 export PATH="$work/bin:$PATH"
@@ -217,20 +234,60 @@ run_deploy() {
     cat scripts/deploy-lock.sh scripts/deploy-remote.sh | bash -s
 }
 
+assert_no_switch() {
+    [[ ! -e "$work/switch-attempt" ]] || fail 'Deploy attempted to switch Nginx'
+    [[ $(cat "$state_file") == blue ]] || fail 'Deploy changed state'
+    [[ $(readlink "$site_link") == /etc/nginx/sites-available/blue-green-blue.conf ]] ||
+        fail 'Deploy changed the Nginx symlink'
+}
+
 expect_exit 42 run_deploy
 [[ $(cat "$work/docker-calls") == 'compose pull' ]] || fail 'Deploy did not reach compose pull'
 [[ ! -e "$DEPLOY_LOCK_DIR" ]] || fail 'Failed pull leaked lock'
+assert_no_switch
 echo 'PASS: streamed deploy released lock after failed compose pull'
 
 rm "$work/docker-calls"
 start_holder
 LOCK_TIMEOUT=1 expect_exit 1 run_deploy > "$work/deploy-output" 2>&1
 grep -F 'could not acquire deployment lock' "$work/deploy-output" >/dev/null || fail 'Deploy did not time out at the lock'
-[[ ! -e "$work/docker-calls" && ! -e "$work/switch-attempt" ]] || fail 'Blocked deploy called Docker or tried to switch'
-[[ $(cat /var/run/blue-green-state) == blue ]] || fail 'Blocked deploy changed state'
-[[ $(readlink /etc/nginx/sites-enabled/blue-green) == /etc/nginx/sites-available/blue-green-blue.conf ]] ||
-    fail 'Blocked deploy changed Nginx symlink'
+[[ ! -e "$work/docker-calls" ]] || fail 'Blocked deploy called Docker'
+assert_no_switch
 touch "$work/stop"
 wait "$holder"
 echo 'PASS: streamed deploy timed out without pulling an image or switching Nginx'
+
+DEPLOY_TEST_MODE=pull-hangs DEPLOY_PULL_TIMEOUT=1 expect_exit 124 run_deploy
+[[ $(cat "$work/docker-calls") == 'compose pull' ]] || fail 'Timed-out pull was followed by another Compose command'
+[[ ! -e "$DEPLOY_LOCK_DIR" ]] || fail 'Timed-out pull leaked lock'
+assert_no_switch
+echo 'PASS: hung compose pull timed out and released the lock without switching Nginx'
+
+rm "$work/docker-calls"
+DEPLOY_PULL_TIMEOUT=1800 expect_exit 1 run_deploy > "$work/budget-output" 2>&1
+grep -F 'insufficient time to release before LOCK_TTL' "$work/budget-output" >/dev/null ||
+    fail 'Deploy did not reject timeouts that exceed the lease'
+[[ ! -e "$work/docker-calls" && ! -e "$DEPLOY_LOCK_DIR" ]] || fail 'Invalid budget started a deploy'
+assert_no_switch
+echo 'PASS: deploy rejected a timeout budget that exceeds the lock lease'
+
+printf 'PORT=3000\n' > "$env_file"
+DEPLOY_TEST_MODE=success expect_exit 1 run_deploy > "$work/image-output" 2>&1
+grep -F 'exactly one DOCKER_IMAGE assignment' "$work/image-output" >/dev/null ||
+    fail 'Deploy did not report the missing assignment'
+[[ ! -e "$work/docker-calls" ]] || fail 'Deploy called Compose with a missing image assignment'
+[[ ! -e "$DEPLOY_LOCK_DIR" ]] || fail 'Missing image assignment leaked lock'
+assert_no_switch
+echo 'PASS: deploy rejected a missing image assignment before Compose or Nginx'
+
+printf 'PORT=3000\n \tDOCKER_IMAGE=mythicc123/multi-container-service:sha-old\n' > "$env_file"
+DEPLOY_TEST_MODE=success expect_exit 0 run_deploy
+[[ $(cat "$env_file") == $'PORT=3000\nDOCKER_IMAGE=mythicc123/multi-container-service:sha-test' ]] ||
+    fail 'Deploy did not rewrite the indented image assignment'
+[[ $(cat "$work/docker-calls") == $'compose pull\ncompose up -d' ]] || fail 'Deploy did not run pull and up'
+[[ $(cat "$state_file") == green ]] || fail 'Successful deploy did not record green'
+[[ $(readlink "$site_link") == /etc/nginx/sites-available/blue-green-green.conf ]] ||
+    fail 'Successful deploy did not switch the Nginx symlink to green'
+[[ ! -e "$DEPLOY_LOCK_DIR" ]] || fail 'Successful deploy leaked lock'
+echo 'PASS: deploy rewrote the indented image assignment and switched to green'
 CONTAINER

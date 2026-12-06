@@ -52,9 +52,10 @@ jobs:
           cache-to: type=gha,mode=max
 
       # BG-06 + BG-08: Stream the scripts and take the lock on EC2.
+      # Allow for the 5-minute lock wait and 18-minute default work budget.
       # Keep this timeout below the default LOCK_TTL in scripts/deploy-lock.sh.
       - name: Run blue-green deployment
-        timeout-minutes: 20
+        timeout-minutes: 25
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}

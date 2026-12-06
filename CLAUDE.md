@@ -16,7 +16,7 @@ The previous slot keeps running after the switch. Automatic rollback is tied to 
 
 - EC2 in `ap-southeast-2` hosts separate Compose projects at `/opt/blue` and `/opt/green` with host ports 3001 and 3002.
 - Nginx serves the slot selected by `/etc/nginx/sites-enabled/blue-green`. The site configs live in `/etc/nginx/sites-available/`.
-- GitHub Actions queues runs in the repository concurrency group (`cancel-in-progress: false`), so a newer push waits for the in-progress run. The CI deploy script uses an atomic lock directory at `/tmp/blue-green-deploy.lock`. It waits up to five minutes by default and reclaims only stale locks under the sidecar `flock`. The 30-minute TTL exceeds the 20-minute deploy step timeout. Rollback and manual `run-deploy.sh` do not take the lock.
+- GitHub Actions queues runs in the repository concurrency group (`cancel-in-progress: false`), so a newer push waits for the in-progress run. The CI deploy script uses an atomic lock directory at `/tmp/blue-green-deploy.lock`. It waits up to five minutes by default and reclaims only stale locks under the sidecar `flock`. The 30-minute TTL exceeds the 25-minute deploy step timeout. On EC2, Compose pull and up default to 600 and 300 seconds respectively, with 30 seconds of kill grace each. Use `DEPLOY_PULL_TIMEOUT` and `DEPLOY_UP_TIMEOUT` to change those limits within the lock lease. Rollback and manual `run-deploy.sh` do not take the lock.
 
 ## Key files
 

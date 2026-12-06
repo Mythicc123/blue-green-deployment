@@ -6,7 +6,28 @@ main() {
     : "${IMAGE_TAG:?IMAGE_TAG is required}"
     local state_file=/var/run/blue-green-state
     local opt_dir="${BG_OPT_DIR:-/opt}"
+    local pull_timeout="${DEPLOY_PULL_TIMEOUT:-600}" up_timeout="${DEPLOY_UP_TIMEOUT:-300}"
+    local ttl="${LOCK_TTL:-1800}"
+    local -a nginx_command=(timeout --kill-after=5s 10s sudo)
     local active_slot inactive_slot inactive_port started remaining health
+    local image_assignment="DOCKER_IMAGE=mythicc123/multi-container-service:$IMAGE_TAG"
+
+    if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+        echo 'ERROR: IMAGE_TAG is not a valid Docker tag.' >&2
+        return 1
+    fi
+    if [[ ! "$pull_timeout" =~ ^[1-9][0-9]{0,8}$ || ! "$up_timeout" =~ ^[1-9][0-9]{0,8}$ ||
+          ! "$ttl" =~ ^[1-9][0-9]{0,8}$ ]]; then
+        echo 'ERROR: deploy timeouts and LOCK_TTL must be positive integer seconds.' >&2
+        return 1
+    fi
+    # Default work budget: 600s pull + 300s up + 2*30s kill grace + 60s health
+    # + 4*(10s + 5s) for the switch and state write = 1080s, below the 1800s TTL.
+    # Reserve another 60s for metadata, the env edit and release.
+    if (( pull_timeout + up_timeout + 2*30 + 60 + 4*(10 + 5) + 60 >= ttl )); then
+        echo 'ERROR: deploy timeouts leave insufficient time to release before LOCK_TTL.' >&2
+        return 1
+    fi
 
     echo "=== Starting deployment (run ${GITHUB_RUN_ID:-local}) ==="
     deploy_lock_acquire
@@ -24,9 +45,13 @@ main() {
 
     echo "[Deploy] Pulling $IMAGE_TAG to $inactive_slot..."
     cd "$opt_dir/$inactive_slot"
-    sed -i "s|^DOCKER_IMAGE=.*|DOCKER_IMAGE=mythicc123/multi-container-service:${IMAGE_TAG}|" .env
-    docker compose pull </dev/null
-    docker compose up -d </dev/null
+    sed -i "s|^[[:blank:]]*DOCKER_IMAGE=.*|$image_assignment|" .env
+    if [[ $(sed -n 's/^[[:blank:]]*\(DOCKER_IMAGE=.*\)$/\1/p' .env) != "$image_assignment" ]]; then
+        echo 'ERROR: .env must contain exactly one DOCKER_IMAGE assignment set to the requested image.' >&2
+        return 1
+    fi
+    timeout --kill-after=30s "${pull_timeout}s" docker compose pull </dev/null
+    timeout --kill-after=30s "${up_timeout}s" docker compose up -d </dev/null
     echo "[Deploy] Deployed."
 
     echo "[Health] Checking $inactive_slot health..."
@@ -49,11 +74,11 @@ main() {
     done
 
     echo "[Nginx] Switching to $inactive_slot..."
-    sudo ln -sf "/etc/nginx/sites-available/blue-green-$inactive_slot.conf" \
+    "${nginx_command[@]}" ln -sf "/etc/nginx/sites-available/blue-green-$inactive_slot.conf" \
         /etc/nginx/sites-enabled/blue-green </dev/null
-    sudo nginx -t </dev/null
-    sudo nginx -s reload </dev/null
-    printf '%s\n' "$inactive_slot" | sudo tee "$state_file" > /dev/null
+    "${nginx_command[@]}" nginx -t </dev/null
+    "${nginx_command[@]}" nginx -s reload </dev/null
+    printf '%s\n' "$inactive_slot" | "${nginx_command[@]}" tee "$state_file" > /dev/null
     echo "[Nginx] Switched to $inactive_slot"
 
     deploy_lock_release
