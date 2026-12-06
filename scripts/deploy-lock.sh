@@ -17,22 +17,17 @@ _deploy_lock_snapshot() {
 
 # Return 0 for free, 1 for held, 2 for stale.
 _deploy_lock_state() {
-    local snapshot=$1 now key value pid='' host='' expires='' created
+    local snapshot=$1 now key value expires='' created
     [[ -n "$snapshot" ]] || return 0
     now=$(date +%s)
     case "$snapshot" in
         DATA$'\n'*)
             while IFS='=' read -r key value; do
-                case "$key" in
-                    PID) pid=$value ;;
-                    HOSTNAME) host=$value ;;
-                    TTL_EPOCH) expires=$value ;;
-                esac
+                if [[ "$key" == TTL_EPOCH ]]; then
+                    expires=$value
+                fi
             done <<< "${snapshot#*$'\n'}"
             if [[ "$expires" =~ ^[0-9]{1,12}$ ]] && (( 10#$expires < now )); then
-                return 2
-            fi
-            if [[ "$host" == "$(hostname)" && "$pid" =~ ^[1-9][0-9]*$ && ! -e "/proc/$pid" ]]; then
                 return 2
             fi
             ;;
