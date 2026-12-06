@@ -80,7 +80,7 @@
 4. Health check passes before Nginx switch is triggered
 5. Smoke test calls Todo API endpoints through public IP after switch
 6. The repository concurrency group queues runs instead of cancelling in-progress ones
-7. The inline deploy step acquires the EC2 lock directory and releases it before smoke testing
+7. The CI deploy script acquires the EC2 lock before pulling, reclaims only stale locks, and releases its own lock before smoke testing. Rollback and manual `run-deploy.sh` skip the lock.
 8. Full pipeline tested end-to-end with a real commit
 9. A failed smoke test triggers rollback to the previous slot if healthy, and the workflow run stays failed
 

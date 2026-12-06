@@ -58,8 +58,8 @@ After setting secrets, push a commit to `master` and verify:
 - Ensure the Docker Hub account has push access to `mythicc123/multi-container-service`
 
 **Deploy step failed:**
-- Inspect the inline SSH deploy step logs to find the failing command.
-- If the lock directory is present, read its metadata at `/tmp/blue-green-deploy.lock/data` on EC2.
+- Inspect the SSH deploy step logs to find the failing command.
+- If the deploy timed out waiting for the lock, check the holder in the step logs or use the [lock diagnostics](../README.md#pipeline-fails-at-lock-acquisition).
 
 **Smoke test failed:**
 - Check the automatic rollback step for the restored slot and public health response, or the error that prevented rollback.
