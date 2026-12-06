@@ -2,6 +2,7 @@
 set -euo pipefail
 
 state_file=/var/run/blue-green-state
+opt_dir="${BG_OPT_DIR:-/opt}"
 site_link=/etc/nginx/sites-enabled/blue-green
 
 echo "=== Rolling back: detecting active slot ==="
@@ -16,6 +17,16 @@ case "$active_slot" in
         exit 1
         ;;
 esac
+
+# CI passes EXPECTED_IMAGE_TAG so it only rolls back the release it deployed.
+if [[ -n "${EXPECTED_IMAGE_TAG:-}" ]]; then
+    active_image=$(grep '^DOCKER_IMAGE=' "$opt_dir/$active_slot/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)
+    if [[ "$active_image" != *":$EXPECTED_IMAGE_TAG" ]]; then
+        echo "ERROR: Active slot $active_slot is not the release this run deployed (expected image tag $EXPECTED_IMAGE_TAG, found '${active_image:-none}')." >&2
+        echo "  Someone already rolled back or redeployed. Traffic was not switched." >&2
+        exit 1
+    fi
+fi
 
 echo ""
 echo "=== Rolling back: $active_slot -> $rollback_slot ==="

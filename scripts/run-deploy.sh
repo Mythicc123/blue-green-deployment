@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-IMAGE_TAG="${IMAGE_TAG:-latest}"
+IMAGE_TAG="${IMAGE_TAG:-}"
+export IMAGE_TAG
 
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/ec2-static-site-key.pem}"
 HOST="${HOST:-13.236.205.122}"
 SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
 
 echo "=== Blue-Green Deployment Pipeline ==="
-echo "Image tag: $IMAGE_TAG"
+echo "Image tag: ${IMAGE_TAG:-(unchanged: DOCKER_IMAGE from the inactive slot's .env)}"
 echo "Host: $HOST"
 echo ""
 

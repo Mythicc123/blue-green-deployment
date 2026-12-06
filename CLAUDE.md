@@ -16,7 +16,7 @@ The previous slot keeps running after the switch. Automatic rollback is tied to 
 
 - EC2 in `ap-southeast-2` hosts separate Compose projects at `/opt/blue` and `/opt/green` with host ports 3001 and 3002.
 - Nginx serves the slot selected by `/etc/nginx/sites-enabled/blue-green`. The site configs live in `/etc/nginx/sites-available/`.
-- GitHub Actions cancels in-progress runs in the repository concurrency group. The inline deploy step uses an EC2 lock directory at `/tmp/blue-green-deploy.lock`.
+- GitHub Actions queues runs in the repository concurrency group (`cancel-in-progress: false`), so a newer push waits for the in-progress run. The inline deploy step uses an EC2 lock directory at `/tmp/blue-green-deploy.lock`.
 
 ## Key files
 

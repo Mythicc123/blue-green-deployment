@@ -77,7 +77,7 @@ The `.github/workflows/deploy.yml` pipeline runs on pushes to `master` and manua
 4. Switch the Nginx symlink, validate the config, reload Nginx, record the new active slot, and release the lock.
 5. Smoke-test the public IP with `GET /health` and Todo API requests. If the smoke step fails, the pipeline checks the still-running previous slot and switches Nginx back if it is healthy. After a successful rollback, the workflow requests public `/health` and prints the response. The run stays failed even when rollback succeeds.
 
-A failure in an earlier step skips the smoke test and automatic rollback. The smoke test is a one-time check for that run.
+A failure in an earlier step skips the smoke test and automatic rollback. The smoke test is a one-time check for that run. Each smoke `curl` has a 5 second connect timeout and a 15 second total timeout, so a stalled request fails the step and reaches rollback. The automatic rollback passes `EXPECTED_IMAGE_TAG=sha-<commit>` to the remote script, which reads `DOCKER_IMAGE` from the active slot's `/opt/<slot>/.env` and refuses to switch (non-zero exit, nothing changed) unless it ends with that tag. This stops a run from rolling back a release it did not deploy, for example after someone already rolled back or redeployed.
 
 ### Manual Deployment
 
@@ -88,11 +88,13 @@ chmod +x get-active-slot.sh deploy.sh health-check.sh switch-nginx.sh
 IMAGE_TAG=sha-YOUR_COMMIT_SHA bash run-deploy.sh
 ```
 
+`run-deploy.sh` passes `IMAGE_TAG` to `deploy.sh`, which rewrites the tag of `DOCKER_IMAGE` in the inactive slot's `/opt/<slot>/.env` before pulling. If `IMAGE_TAG` is not set, the image is whatever `DOCKER_IMAGE` already says in that `.env`. Running `deploy.sh` directly behaves the same way.
+
 The manual deploy helper checks public health after switching. A failed public health check exits and leaves rollback to the operator.
 
 ### Manual Rollback
 
-From the repo root, run `bash scripts/rollback.sh`. Set `HOST` or `SSH_KEY` to override the default EC2 host or key path. The wrapper runs the same remote script as CI. It reads `/var/run/blue-green-state` (default `blue`), checks the other slot’s localhost health with retries, and exits before changing Nginx if that slot is unhealthy. With a healthy target, it switches the Nginx symlink, validates and reloads Nginx, then records the active slot. Failed validation or reload restores the original symlink.
+From the repo root, run `bash scripts/rollback.sh`. Set `HOST` or `SSH_KEY` to override the default EC2 host or key path. The wrapper runs the same remote script as CI. It does not set `EXPECTED_IMAGE_TAG`, so it does not check which release is active. It reads `/var/run/blue-green-state` (default `blue`), checks the other slot’s localhost health with retries, and exits before changing Nginx if that slot is unhealthy. With a healthy target, it switches the Nginx symlink, validates and reloads Nginx, then records the active slot. Failed validation or reload restores the original symlink.
 
 ### Demonstrate Automatic Rollback
 
@@ -165,7 +167,7 @@ See [.github/README-secrets.md](.github/README-secrets.md) for step-by-step setu
 
 ## Concurrency Control
 
-GitHub Actions uses a repository-wide concurrency group with `cancel-in-progress: true`. The inline deploy step clears any existing `/tmp/blue-green-deploy.lock` artifact before attempting to acquire that path with `mkdir`. It records metadata in the lock directory and releases it before the smoke step starts. The manual shell scripts run independently of the workflow’s concurrency group.
+GitHub Actions uses a repository-wide concurrency group with `cancel-in-progress: false`: a newer push waits for the in-progress run instead of cancelling it, so a newer push does not stop a run between the Nginx switch and its smoke test (a manual cancel still can). The inline deploy step clears any existing `/tmp/blue-green-deploy.lock` artifact before attempting to acquire that path with `mkdir`. It records metadata in the lock directory and releases it before the smoke step starts. The manual shell scripts run independently of the workflow’s concurrency group.
 
 ---
 

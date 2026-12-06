@@ -23,7 +23,7 @@
 
 - [ ] **BG-06**: Automated CI/CD pipeline on push — GitHub Actions `deploy.yml` triggers on push to `master` and manual dispatch. Steps: determine active slot, deploy to inactive slot, health check, Nginx switch, smoke test.
 - [ ] **BG-07**: Immutable Docker image tags — the workflow pushes images tagged `sha-<github-sha>` and deploys that tag.
-- [ ] **BG-08**: Concurrency lock — GitHub Actions cancels in-progress runs in the repository concurrency group. The inline deploy step uses an EC2 lock directory (`/tmp/blue-green-deploy.lock`).
+- [ ] **BG-08**: Concurrency lock — GitHub Actions queues runs in the repository concurrency group (`cancel-in-progress: false`), so a newer push waits for the in-progress run. The inline deploy step uses an EC2 lock directory (`/tmp/blue-green-deploy.lock`).
 - [ ] **BG-09**: Smoke test after switch — CI/CD calls Todo API endpoints (GET/POST/PUT/DELETE) through the public IP after Nginx switch to confirm full path works.
 
 ### Rollback

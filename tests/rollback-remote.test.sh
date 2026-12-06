@@ -18,6 +18,11 @@ rm -f /etc/nginx/sites-enabled/default
 ln -s /etc/nginx/sites-available/blue-green-blue.conf "$site_link"
 echo blue > "$state_file"
 
+export BG_OPT_DIR=/tmp/opt
+mkdir -p "$BG_OPT_DIR/blue" "$BG_OPT_DIR/green"
+echo DOCKER_IMAGE=mythicc123/multi-container-service:sha-old > "$BG_OPT_DIR/green/.env"
+echo DOCKER_IMAGE=mythicc123/multi-container-service:sha-abc123 > "$BG_OPT_DIR/blue/.env"
+
 cat > /tmp/health.py <<'PYTHON'
 import json
 import sys
@@ -83,8 +88,16 @@ else
 fi
 assert_active blue
 
-bash scripts/rollback-remote.sh
+if EXPECTED_IMAGE_TAG=sha-other bash scripts/rollback-remote.sh; then
+    echo "FAIL: rollback accepted a mismatched EXPECTED_IMAGE_TAG" >&2
+    exit 1
+fi
+assert_active blue
+echo "PASS: mismatched EXPECTED_IMAGE_TAG refused and left state, symlink and traffic on blue"
+
+EXPECTED_IMAGE_TAG=sha-abc123 bash scripts/rollback-remote.sh
 assert_active green
+echo "PASS: matching EXPECTED_IMAGE_TAG rolled back to green"
 echo "PASS: rollback switched state, symlink and Nginx traffic to green"
 
 kill "$blue_pid"
