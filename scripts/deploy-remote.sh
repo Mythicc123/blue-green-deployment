@@ -78,7 +78,9 @@ main() {
         /etc/nginx/sites-enabled/blue-green </dev/null
     "${nginx_command[@]}" nginx -t </dev/null
     "${nginx_command[@]}" nginx -s reload </dev/null
-    printf '%s\n' "$inactive_slot" | "${nginx_command[@]}" tee "$state_file" > /dev/null
+    # No timeout here: killing this local write after the reload would leave the
+    # state file naming the old slot while Nginx serves the new one.
+    printf '%s\n' "$inactive_slot" | sudo tee "$state_file" > /dev/null
     echo "[Nginx] Switched to $inactive_slot"
 
     deploy_lock_release
