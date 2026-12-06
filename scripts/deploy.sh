@@ -29,13 +29,24 @@ echo "Active slot: $active_slot"
 echo "Deploying to inactive slot: $inactive_slot (port $port)"
 
 # Deploy via SSH heredoc: pass slot/port as arguments to avoid local expansion
-ssh $SSH_OPTS -i "$SSH_KEY" ubuntu@$HOST bash -s -- "$inactive_slot" "$port" << 'REMOTE'
+ssh $SSH_OPTS -i "$SSH_KEY" ubuntu@$HOST bash -s -- "$inactive_slot" "$port" "${IMAGE_TAG:-}" << 'REMOTE'
 set -euo pipefail
 
 inactive_slot="$1"
 port="$2"
+image_tag="$3"
 
 cd /opt/"$inactive_slot"
+
+# An explicit IMAGE_TAG replaces the tag of DOCKER_IMAGE in this slot's .env
+if [[ -n "$image_tag" ]]; then
+    if [[ ! "$image_tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+        echo "ERROR: Invalid IMAGE_TAG '$image_tag'"
+        exit 1
+    fi
+    current_image=$(grep DOCKER_IMAGE .env | cut -d= -f2)
+    sed -i "s|^DOCKER_IMAGE=.*|DOCKER_IMAGE=${current_image%:*}:${image_tag}|" .env
+fi
 
 DOCKER_IMAGE=$(grep DOCKER_IMAGE .env | cut -d= -f2)
 echo "Pulling image: $DOCKER_IMAGE"

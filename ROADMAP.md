@@ -4,7 +4,7 @@
 **Granularity:** Coarse
 **Mode:** Yolo
 **Phases:** 3
-**Coverage:** 14/14 requirements mapped
+**Coverage:** 15/15 requirements mapped
 
 ---
 
@@ -31,7 +31,7 @@
 2. Blue container starts on port 3001, green on port 3002
 3. Both containers connect to shared MongoDB (multi-container-service)
 4. Two Nginx config files (`blue-green-blue.conf`, `blue-green-green.conf`) exist and pass `nginx -t`
-5. Active slot can be switched via `ln -sf` + `nginx -s reload` with zero downtime
+5. Active slot can be switched via `ln -sf` + `nginx -s reload` after validating the config with `nginx -t`
 6. Health endpoint (`/health`) verifies MongoDB connectivity
 7. Both environments use environment variables (`.env` files), not baked-in connection strings
 
@@ -53,7 +53,7 @@
 1. `scripts/deploy.sh` deploys to inactive slot based on `/var/run/blue-green-state`
 2. `scripts/health-check.sh` polls `localhost:<port>/health` with retry logic
 3. `scripts/switch-nginx.sh` runs `ln -sf` + `nginx -t` + `nginx -s reload`
-4. `scripts/rollback.sh` flips Nginx back to previous slot in one command
+4. `scripts/rollback.sh` switches Nginx back if the other slot passes its health check
 5. `/var/run/blue-green-state` is updated after each switch
 6. Container logs readable via `docker compose logs`
 7. Nginx logs readable from `/var/log/nginx/`
@@ -67,21 +67,22 @@
 
 ### Phase 3: CI/CD Pipeline
 
-**Goal:** GitHub Actions pipeline automates build, deploy, health check, switch, and smoke test on every push to main. Concurrency protection prevents simultaneous deployments.
+**Goal:** GitHub Actions pipeline automates build, deploy, health check, switch, and smoke test on pushes to `master` and manual dispatches. The workflow uses a repository concurrency group and attempts rollback if the smoke step fails.
 
 **Depends on:** Phase 2
 
-**Requirements:** BG-06, BG-07, BG-08, BG-09
+**Requirements:** BG-06, BG-07, BG-08, BG-09, BG-15
 
 **Success Criteria** (what must be TRUE):
-1. `.github/workflows/deploy.yml` triggers on push to main
+1. `.github/workflows/deploy.yml` triggers on push to `master` and manual dispatch
 2. Pipeline determines active slot, deploys to inactive slot
 3. Docker images tagged with git SHA (not `latest`)
 4. Health check passes before Nginx switch is triggered
 5. Smoke test calls Todo API endpoints through public IP after switch
-6. Concurrency group prevents simultaneous runs
-7. Deployment lock file prevents CI and manual deploys from colliding
+6. The repository concurrency group queues runs instead of cancelling in-progress ones
+7. The inline deploy step acquires the EC2 lock directory and releases it before smoke testing
 8. Full pipeline tested end-to-end with a real commit
+9. A failed smoke test triggers rollback to the previous slot if healthy, and the workflow run stays failed
 
 **Plans:** 2 plans
 - [ ] 03-01-PLAN.md — GitHub Actions deploy workflow
@@ -117,5 +118,6 @@
 | BG-07 | Phase 3 | Pending |
 | BG-08 | Phase 3 | Pending |
 | BG-09 | Phase 3 | Pending |
+| BG-15 | Phase 3 | Implemented |
 
-**v1 coverage: 14/14** — All requirements mapped. No orphans.
+**v1 coverage: 15/15** — All requirements mapped. No orphans.

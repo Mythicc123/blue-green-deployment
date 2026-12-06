@@ -1,70 +1,45 @@
-# blue-green-deployment — CLAUDE.md
+# blue-green-deployment
 
-Zero-downtime blue-green deployment on EC2 using Docker, Nginx, and GitHub Actions. Maintained by Mythicc123. Default branch: **master**. Fully complete portfolio project.
+Blue-green deployment on EC2 using Docker Compose, Nginx, and GitHub Actions. Maintained by Mythicc123. Default branch is `master`.
 
-## What it does
+## Deployment flow
 
-Deploys a Dockerised application to EC2 with zero downtime by:
+1. Build and push a Docker image tagged `sha-<github-sha>`.
+2. Acquire the EC2 deployment lock and start the image in the inactive slot.
+3. Gate the traffic switch on the inactive slot’s localhost health response.
+4. Update the Nginx site symlink, run `nginx -t`, reload Nginx, record the active slot, and release the lock.
+5. Smoke-test the public API. If that step fails, run the remote rollback script. It restores traffic to the previous slot if it is healthy. After successful rollback the workflow requests public `/health`. The run stays failed.
 
-1. Building a new Docker image (SHA-tagged)
-2. Starting the new container alongside the existing one
-3. Running a health check against the new container
-4. Atomically switching Nginx upstream to the new container
-5. Running a smoke test to verify the switch
-6. Stopping and removing the old container
-7. On any failure: rolling back to the previous container
+The previous slot keeps running after the switch. Automatic rollback is tied to failure of the smoke step. Build, lock, deploy, and pre-switch health failures skip the smoke and rollback steps.
 
 ## Architecture
 
-- **Compute:** EC2 (ap-southeast-2)
-- **Reverse proxy:** Nginx — upstream config swapped atomically during deployment
-- **Containers:** Docker, SHA-tagged images (never use `:latest`)
-- **CI/CD:** GitHub Actions
-- **Locking:** Atomic filesystem lock to prevent concurrent deployments
-- **Rollback:** Automatic on health check or smoke test failure
+- EC2 in `ap-southeast-2` hosts separate Compose projects at `/opt/blue` and `/opt/green` with host ports 3001 and 3002.
+- Nginx serves the slot selected by `/etc/nginx/sites-enabled/blue-green`. The site configs live in `/etc/nginx/sites-available/`.
+- GitHub Actions queues runs in the repository concurrency group (`cancel-in-progress: false`), so a newer push waits for the in-progress run. The inline deploy step uses an EC2 lock directory at `/tmp/blue-green-deploy.lock`.
 
-## Key Files
+## Key files
 
-```
-.github/
-└── workflows/
-    └── deploy.yml     # Full pipeline: build → deploy → health check → switch → smoke test
-deploy.sh              # Main deployment script — atomic swap logic lives here
-nginx/
-└── upstream.conf      # Nginx upstream config — rewritten during blue-green switch
-```
+- `.github/workflows/deploy.yml` contains the inline CI deploy, public smoke test, and automatic rollback step.
+- `scripts/run-deploy.sh` runs the manual deployment helpers.
+- `scripts/rollback.sh` sends `scripts/rollback-remote.sh` to EC2 over SSH.
+- `nginx/blue-green-{blue,green}.conf` are the configs for the two slots.
 
 ## Commands
 
 ```bash
-# Run deployment manually (from EC2)
-./deploy.sh
+# On EC2, inspect the recorded slot and enabled site
+cat /var/run/blue-green-state
+readlink /etc/nginx/sites-enabled/blue-green
 
-# Check which container is currently active
-docker ps
-
-# Check Nginx upstream
-cat nginx/upstream.conf
-
-# Roll back manually
-./rollback.sh   # if exists, otherwise restart previous container manually
+# From the repo root, roll back on EC2 or run the local Docker test
+bash scripts/rollback.sh
+bash tests/rollback-remote.test.sh
 ```
 
-> **If modifying the deployment script:**
-> - The filesystem lock is critical — do not remove or weaken it. Concurrent deploys corrupt the Nginx config.
-> - SHA-tagged images are mandatory — the rollback logic depends on knowing the exact previous image digest
-> - Health check must pass before Nginx switch — never skip it
-> - Smoke test runs after switch — if it fails, the rollback fires automatically
+## Deployment changes
 
-> **If modifying the Nginx config:**
-> - `nginx/upstream.conf` is rewritten by `deploy.sh` — manual edits will be overwritten on next deploy
-> - Test Nginx config with: `nginx -t` before reloading
-> - Reload (not restart) Nginx to apply upstream changes with zero dropped connections: `nginx -s reload`
-
-## Gotchas
-
-- Default branch is `master`, not `main`
-- This project is fully complete — don't add features unless asked. The value is in its clean, readable implementation.
-- SHA-tagged images only — `:latest` breaks rollback
-- The atomic lock file path is hardcoded in `deploy.sh` — don't move it without updating the script
-- Portfolio project: interviewers will read `deploy.sh`. Keep it clean and well-commented.
+- Keep the localhost health check before the Nginx switch and the public smoke test after it.
+- Use the commit SHA tag for CI deploys. Rollback selects the other running slot from `/var/run/blue-green-state`.
+- Keep the Nginx validation and reload in order. The rollback script restores the original symlink if validation or reload fails and records the new active slot after a successful reload.
+- Use the manual workflow input `simulate_smoke_failure` to exercise rollback after a real switch.

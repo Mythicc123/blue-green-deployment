@@ -1,6 +1,6 @@
 # Blue-Green Deployment System
 
-Zero-downtime deployment for a Node.js Todo API on AWS EC2. Every push to `master` triggers a full pipeline: Docker build → deploy to inactive slot → health check → Nginx switch → smoke test.
+Blue-green deployment for a Node.js Todo API on AWS EC2. Pushes to `master` build and deploy to the inactive slot, check its health, switch traffic, and smoke-test the public API. A failed smoke test triggers a switch back to the previous slot if it passes its health check.
 
 **Live pipeline:** https://github.com/Mythicc123/blue-green-deployment/actions
 
@@ -21,7 +21,7 @@ Nginx (port 80) ─── switches between ───► /opt/blue/  (blue-api co
    └────────────────────────────────────────┘
 ```
 
-Two Docker Compose environments (`/opt/blue`, `/opt/green`) run simultaneously. Nginx routes traffic to one at a time. Deploying switches the inactive slot, health-checks it, then flips Nginx — zero downtime.
+Two Docker Compose environments (`/opt/blue`, `/opt/green`) run simultaneously. Nginx routes traffic to one at a time. The pipeline deploys and health-checks the inactive slot before switching Nginx. The previous slot keeps running for rollback.
 
 **State:** `/var/run/blue-green-state` contains `blue` or `green` (the currently active slot).
 
@@ -50,11 +50,13 @@ blue-green-deployment/
 │   ├── switch-nginx.sh          # Switch Nginx symlink + reload
 │   ├── run-deploy.sh            # Orchestrator: deploy → health check → switch
 │   ├── get-active-slot.sh       # Read /var/run/blue-green-state
-│   ├── rollback.sh              # Switch Nginx back to previous slot
+│   ├── rollback.sh              # Run the rollback script on EC2 via SSH
+│   ├── rollback-remote.sh       # Check fallback health, switch Nginx and record the active slot
 │   ├── ec2-lock.sh             # Manual lock diagnostics utility
 │   ├── logs.sh                 # Tail container logs
 │   ├── setup-envs.sh           # Create /opt directories on EC2
 │   └── setup-nginx.sh          # Install Nginx configs on EC2
+├── tests/rollback-remote.test.sh # Docker integration test
 ├── src/                         # Todo API source (Docker build context)
 ├── Dockerfile                   # Multi-stage Node.js 20 Alpine build
 ├── package.json
@@ -67,38 +69,40 @@ blue-green-deployment/
 
 ### CI/CD Pipeline (automated)
 
-Every push to `master` runs the `.github/workflows/deploy.yml` pipeline:
+The `.github/workflows/deploy.yml` pipeline runs on pushes to `master` and manual dispatches.
 
-1. **Build & Push** — Docker image built and pushed to Docker Hub with immutable SHA tag (`mythicc123/multi-container-service:sha-<github-sha>`)
-2. **Lock** — Atomic mkdir lock acquired at `/tmp/blue-green-deploy.lock` (prevents simultaneous deploys)
-3. **Deploy** — Pulls new image to the inactive slot (`/opt/blue` or `/opt/green`)
-4. **Health Check** — Polls `http://localhost:<port>/health` until healthy (60s timeout)
-5. **Switch** — `ln -sf` swaps Nginx config + `nginx -s reload`
-6. **Smoke Test** — GET/POST/PUT/DELETE against public IP
-7. **Unlock** — Lock released
+1. Build and push the Docker image with the commit SHA tag `mythicc123/multi-container-service:sha-<github-sha>`.
+2. Acquire the EC2 deployment lock, then pull and start the image in the inactive slot.
+3. Poll the inactive slot’s localhost `/health` endpoint for `"status":"ok"`. If the health check fails, the pipeline exits before switching traffic.
+4. Switch the Nginx symlink, validate the config, reload Nginx, record the new active slot, and release the lock.
+5. Smoke-test the public IP with `GET /health` and Todo API requests. If the smoke step fails, the pipeline checks the still-running previous slot and switches Nginx back if it is healthy. After a successful rollback, the workflow requests public `/health` and prints the response. The run stays failed even when rollback succeeds.
+
+A failure in an earlier step skips the smoke test and automatic rollback. The smoke test is a one-time check for that run. Each smoke `curl` has a 5 second connect timeout and a 15 second total timeout, so a stalled request fails the step and reaches rollback. The automatic rollback passes `EXPECTED_IMAGE_TAG=sha-<commit>` to the remote script, which reads `DOCKER_IMAGE` from the active slot's `/opt/<slot>/.env` and refuses to switch (non-zero exit, nothing changed) unless it ends with that tag. This stops a run from rolling back a release it did not deploy, for example after someone already rolled back or redeployed.
 
 ### Manual Deployment
 
 ```bash
-# SSH to EC2
-ssh -o StrictHostKeyChecking=no -i ~/.ssh/ec2-static-site-key.pem ubuntu@13.236.205.122
-
-# Run the orchestrator (determines active slot, deploys to inactive, switches)
-IMAGE_TAG=sha-<git-sha> bash /tmp/deploy/run-deploy.sh
-
-# Rollback to previous slot (instant — just Nginx switch, no redeploy)
-bash scripts/rollback.sh
+# Run from your local checkout with the desired commit SHA
+cd scripts
+chmod +x get-active-slot.sh deploy.sh health-check.sh switch-nginx.sh
+IMAGE_TAG=sha-YOUR_COMMIT_SHA bash run-deploy.sh
 ```
 
-### Manual Lock Management
+`run-deploy.sh` passes `IMAGE_TAG` to `deploy.sh`, which rewrites the tag of `DOCKER_IMAGE` in the inactive slot's `/opt/<slot>/.env` before pulling. If `IMAGE_TAG` is not set, the image is whatever `DOCKER_IMAGE` already says in that `.env`. Running `deploy.sh` directly behaves the same way.
 
-```bash
-# Check lock status
-bash scripts/ec2-lock.sh status
+The manual deploy helper checks public health after switching. A failed public health check exits and leaves rollback to the operator.
 
-# Force-clean a stale lock (TTL expired)
-bash scripts/ec2-lock.sh cleanup
-```
+### Manual Rollback
+
+From the repo root, run `bash scripts/rollback.sh`. Set `HOST` or `SSH_KEY` to override the default EC2 host or key path. The wrapper runs the same remote script as CI. It does not set `EXPECTED_IMAGE_TAG`, so it does not check which release is active. It reads `/var/run/blue-green-state` (default `blue`), checks the other slot’s localhost health with retries, and exits before changing Nginx if that slot is unhealthy. With a healthy target, it switches the Nginx symlink, validates and reloads Nginx, then records the active slot. Failed validation or reload restores the original symlink.
+
+### Demonstrate Automatic Rollback
+
+Use a deployment where both slots can pass health checks. In GitHub Actions, open **Deploy to EC2 (Blue-Green)**, select **Run workflow**, and enable `simulate_smoke_failure`. This performs a real deployment and switches traffic before deliberately failing the smoke step. Check the rollback step for the restored slot and public health response. The run should end red. Push-triggered runs always use normal smoke tests.
+
+### Test Rollback Locally
+
+Run `bash tests/rollback-remote.test.sh` from the repo root with Docker running. The test uses real Nginx and the repository’s slot configs to verify traffic, the symlink, and the state file after a successful rollback, an unhealthy target, a rejected Nginx config, and manual rollback through a fake SSH command.
 
 ---
 
@@ -133,7 +137,7 @@ See [.github/README-secrets.md](.github/README-secrets.md) for step-by-step setu
 
 ### Ports
 
-| Slot | Container Port | Host Port | Nginx health check |
+| Slot | Container Port | Host Port | Direct health URL |
 |------|---------------|-----------|--------------------|
 | blue | 3000 | 3001 | `http://localhost:3001/health` |
 | green | 3000 | 3002 | `http://localhost:3002/health` |
@@ -143,7 +147,7 @@ See [.github/README-secrets.md](.github/README-secrets.md) for step-by-step setu
 - `/etc/nginx/sites-available/blue-green-blue.conf` — proxies to `localhost:3001`
 - `/etc/nginx/sites-available/blue-green-green.conf` — proxies to `localhost:3002`
 - Active config symlinked at `/etc/nginx/sites-enabled/blue-green`
-- Switched via `ln -sf` + `nginx -s reload` (zero downtime)
+- Switched via `ln -sf`, `nginx -t`, and `nginx -s reload`
 
 ### Health Endpoint
 
@@ -163,10 +167,7 @@ See [.github/README-secrets.md](.github/README-secrets.md) for step-by-step setu
 
 ## Concurrency Control
 
-Two layers prevent simultaneous deployments:
-
-1. **GitHub Actions** — `concurrency: group: ${{ github.repository }}, cancel-in-progress: true` cancels any in-progress run when a new push arrives
-2. **EC2 filesystem** — atomic `mkdir` lock at `/tmp/blue-green-deploy.lock` with 10-minute TTL. If a run crashes, the TTL expires and the next run cleans it automatically
+GitHub Actions uses a repository-wide concurrency group with `cancel-in-progress: false`: a newer push waits for the in-progress run instead of cancelling it, so a newer push does not stop a run between the Nginx switch and its smoke test (a manual cancel still can). The inline deploy step clears any existing `/tmp/blue-green-deploy.lock` artifact before attempting to acquire that path with `mkdir`. It records metadata in the lock directory and releases it before the smoke step starts. The manual shell scripts run independently of the workflow’s concurrency group.
 
 ---
 
@@ -227,11 +228,13 @@ git commit -m "feat: new feature" && git push origin master
 # Check what's holding the lock
 ssh ubuntu@13.236.205.122 "cat /tmp/blue-green-deploy.lock/data"
 
-# Force-clean stale lock
-ssh ubuntu@13.236.205.122 "bash /tmp/deploy/ec2-lock.sh cleanup"
+# Inspect the lock directory on EC2
+ssh ubuntu@13.236.205.122 "ls -ld /tmp/blue-green-deploy.lock"
 ```
 
 ### Smoke test fails after deploy
+
+Check the automatic rollback step in the failed run for the result before deciding whether to run manual rollback. The manual command targets the slot opposite the recorded active slot.
 
 ```bash
 # Check which slot is active
@@ -257,6 +260,8 @@ ssh ubuntu@13.236.205.122 "curl http://localhost:3001/health"
 ---
 
 ## Reference
+
+Files under `.planning/done/` are archived plans, research, and milestone records. This README describes the current workflow.
 
 This project follows the blue-green deployment pattern described in [Martin Fowler's Bliki](https://martinfowler.com/bliki/BlueGreenDeployment.html).
 
