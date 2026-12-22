@@ -2,7 +2,7 @@
 
 Blue-green deployment for a Node.js Todo API on AWS EC2. Pushes to `master` build and deploy to the inactive slot, check its health, switch traffic, and smoke-test the public API. A failed smoke test triggers a switch back to the previous slot if it passes its health check.
 
-**Live pipeline:** https://github.com/Mythicc123/blue-green-deployment/actions
+**Pipeline:** [`deploy.yml`](.github/workflows/deploy.yml). The EC2 host is currently shut down, so there is no live deployment to link to. The deploy lock, the rollback and switching under load each have a [Docker test](tests).
 
 ---
 
